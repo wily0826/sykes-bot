@@ -1,6 +1,7 @@
 """
 主程式入口 — 賽克斯策略
 """
+import london_bot
 import asyncio
 import json
 import logging
@@ -530,7 +531,9 @@ async def main() -> None:
         ),
         reply_markup=tg_module.MAIN_KB,   # ← 上線時就直接顯示鍵盤
     )
-
+    
+    london_bot.start_in_background()
+    
     try:
         # 掃描迴圈 + TP1 監控 + 持倉健康 + 日報排程同時執行
         await asyncio.gather(
