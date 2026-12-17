@@ -1,27 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-倫敦突破 × BingX 模擬倉（VST）自動交易模組  v2（加上回測單）
+倫敦突破 × BingX 模擬倉（VST）自動交易模組  v3（分批停利）
 ================================================================
-規則與回測完全相同（gold_strats.py --strategies london --rr 1 --be 0）：
+規則與回測完全相同（london_confirm.py：2018～2026 年 9 組分批全部通過）：
   • 區間：紐約時間 20:00～01:00 這 5 小時的最高、最低（1 分 K）
   • 區間高度要在 01:00 收盤價的 0.30%～1.60% 之間，否則當天不做
   • 進場：價格碰到「最高 + 0.02%」做多、「最低 − 0.02%」做空，先到先做，一天最多一筆
-  • 停損：區間另一側再多 0.02%，但最遠不超過 0.6%；停利 1R；不拉保本
+  • 停損：區間另一側再多 0.02%，但最遠不超過 0.6%
+  • 停利（v3）：走到 2.5R 先出一半（交易所掛好的停利單），剩下一半停損移到進場價，跑到紐約 14:00 平倉
+    LB_EXIT=fixed 可以切回 v2 的固定停利（LB_RR，預設 1R）
   • 紐約 14:00 還沒觸發就收工；有持倉就市價平倉
   • 紐約週六、週日不做（週五 14:00 一定已經平倉）
   • 每筆風險 = 權益 × 0.5%
 
 回測單（v2 新增，robust_bias.py 穩健度 10/10 通過；LB_RETEST=0 可關閉）：
-  • 紐約 08:00（台灣冬令 21:00）第一筆「已經停利」或「還在場內而且賺錢」→ 方向成立
-  • 價格還在突破價外面 → 在突破價掛限價單等回測，停損停利跟第一筆完全一樣（1R）
+  • 紐約 08:00（台灣冬令 21:00）第一筆「已經分批出過一半」或「還在場內而且賺錢」→ 方向成立
+  • 價格還在突破價外面 → 在突破價掛限價單等回測，停損跟第一筆一樣，停利一樣是 2.5R 出一半＋保本
   • 第一筆還在場內時等於加碼；第一筆已出場時是新倉
   • 12:00 前沒成交就取消；14:00 一樣全部平倉
 
 安全設計：
   • 只連 BingX 模擬倉網域（open-api-vst），寫死在程式裡，改環境變數也切不到真倉
   • 金鑰只從環境變數讀（沿用你原本的 BINGX_API_KEY / BINGX_API_SECRET）
-  • 進場用「市價單＋附帶停損停利」，成交當下就有保護；保護單掛不上就立刻平倉
+  • 進場用「市價單＋附帶停損」，成交當下就有保護；保護單掛不上就立刻平倉
   • 重新部署或重啟後，會依交易所上的實際持倉接續，不會重複進場
+  • 出場方式（LB_EXIT／LB_PART_R／LB_RR）改了，累計筆數自動從 0 重新算
 
 用法（加進原本的機器人）：
     import london_bot
@@ -127,6 +130,9 @@ class Cfg:
     retest: bool = True              # 回測單
     rt_start: str = "08:00"          # 紐約時間：判斷方向、掛單
     rt_cancel: str = "12:00"         # 紐約時間：沒成交就取消
+    exit_mode: str = "split"         # split：2.5R 先出一半＋剩下保本跑到 14:00（v3）｜fixed：固定停利 rr（v2）
+    part_r: float = 2.5              # 分批停利的位置（R）
+    part_frac: float = 0.5           # 分批出場的比例
 
     @classmethod
     def from_env(cls) -> "Cfg":
@@ -144,6 +150,8 @@ class Cfg:
         c.poll_sec = float(_env("LB_POLL_SEC", default="2"))
         c.data_dir = _env("LB_DATA_DIR", default="lb_data")
         c.retest = _env("LB_RETEST", default="1").lower() not in ("0", "false", "no", "off")
+        c.exit_mode = _env("LB_EXIT", default="split").lower()
+        c.part_r = float(_env("LB_PART_R", default="2.5"))
         c.validate()
         return c
 
@@ -158,6 +166,12 @@ class Cfg:
             raise ValueError("LB_LEVERAGE 要在 1～20 之間")
         if self.max_trades < 1:
             raise ValueError("LB_MAX_TRADES 至少 1")
+        if self.exit_mode not in ("split", "fixed"):
+            raise ValueError("LB_EXIT 只能是 split 或 fixed")
+        if not 1.5 <= self.part_r <= 4:
+            raise ValueError("LB_PART_R 要在 1.5～4 之間（回測驗證過 2～3）")
+        if not 0.2 <= self.part_frac <= 0.8:
+            raise ValueError("分批比例要在 0.2～0.8 之間")
         self.poll_sec = max(1.0, self.poll_sec)      # 行情 API 每個 IP 每秒 1 次，不能更快
 
 
@@ -451,17 +465,21 @@ class BingX:
     def _pos_side(self, side: int) -> str:
         return ("LONG" if side == 1 else "SHORT") if self.dual else "BOTH"
 
-    def _attach(self, sl: float, tp: float) -> dict:
+    def _attach(self, sl: float | None, tp: float | None) -> dict:
         pp = self.spec.price_prec
-        return {"stopLoss": json.dumps({"type": "STOP_MARKET", "stopPrice": round(sl, pp),
-                                        "workingType": "CONTRACT_PRICE"}, separators=(",", ":")),
-                "takeProfit": json.dumps({"type": "TAKE_PROFIT_MARKET", "stopPrice": round(tp, pp),
-                                          "workingType": "CONTRACT_PRICE"}, separators=(",", ":"))}
+        out = {}
+        if sl is not None:
+            out["stopLoss"] = json.dumps({"type": "STOP_MARKET", "stopPrice": round(sl, pp),
+                                          "workingType": "CONTRACT_PRICE"}, separators=(",", ":"))
+        if tp is not None:
+            out["takeProfit"] = json.dumps({"type": "TAKE_PROFIT_MARKET", "stopPrice": round(tp, pp),
+                                            "workingType": "CONTRACT_PRICE"}, separators=(",", ":"))
+        return out
 
     def open_market(self, side: int, qty: float, sl: float | None, tp: float | None) -> str:
         p = {"symbol": self.spec.symbol, "type": "MARKET", "side": "BUY" if side == 1 else "SELL",
              "positionSide": self._pos_side(side), "quantity": self._fq(qty)}
-        if sl is not None and tp is not None:
+        if sl is not None:                                    # v2：停損＋停利一起附帶；v3：只附帶停損
             p.update(self._attach(sl, tp))
         d = self._signed("POST", "/openApi/swap/v2/trade/order", p)
         o = d.get("order", d) if isinstance(d, dict) else {}
@@ -471,7 +489,7 @@ class BingX:
         p = {"symbol": self.spec.symbol, "type": "LIMIT", "side": "BUY" if side == 1 else "SELL",
              "positionSide": self._pos_side(side), "quantity": self._fq(qty), "price": self._fp(price),
              "timeInForce": "GTC"}
-        if sl is not None and tp is not None:
+        if sl is not None:
             p.update(self._attach(sl, tp))
         d = self._signed("POST", "/openApi/swap/v2/trade/order", p)
         o = d.get("order", d) if isinstance(d, dict) else {}
@@ -492,6 +510,17 @@ class BingX:
             "side": "SELL" if side == 1 else "BUY", "positionSide": self._pos_side(side),
             "quantity": self._fq(qty), "stopPrice": self._fp(price),
             "workingType": "CONTRACT_PRICE", "closePosition": "true"})
+
+    def place_reduce(self, side: int, qty: float, kind: str, price: float) -> str:
+        """只平掉指定數量的停損（kind="sl"）或停利（kind="tp"）單（分批用），回傳訂單編號。"""
+        p = {"symbol": self.spec.symbol, "type": "STOP_MARKET" if kind == "sl" else "TAKE_PROFIT_MARKET",
+             "side": "SELL" if side == 1 else "BUY", "positionSide": self._pos_side(side),
+             "quantity": self._fq(qty), "stopPrice": self._fp(price), "workingType": "CONTRACT_PRICE"}
+        if not self.dual:
+            p["reduceOnly"] = "true"
+        d = self._signed("POST", "/openApi/swap/v2/trade/order", p)
+        o = d.get("order", d) if isinstance(d, dict) else {}
+        return str(o.get("orderId", o.get("orderID", "")))
 
     def close_all(self):
         self._signed("POST", "/openApi/swap/v2/trade/closeAllPositions", {"symbol": self.spec.symbol})
@@ -625,17 +654,34 @@ class LondonBot:
             self.ex.set_leverage(self.cfg.leverage)
         except BingXError as e:
             self._error(f"設定槓桿失敗（{e.code} {e.msg}），沿用帳戶目前的槓桿")
+        st = self.st
+        mode = f"split{self.cfg.part_r:g}" if self.split else f"fixed{self.cfg.rr:g}"
+        reset_note = ""
+        if st.get("exit_mode", "fixed1" if st["n"] else None) not in (mode, None):
+            old_n = st["n"]                                   # 出場方式換了：統計從 0 重新算（舊交易留在舊的 CSV）
+            st.update(n=0, wins=0, sum_r=0.0, sum_slip=0.0, n_rt=0, wins_rt=0, sum_r_rt=0.0, stopped=False)
+            reset_note = f"\n🆕 出場方式改了，累計筆數從 0 重新算（之前的 {old_n} 筆會另存成 lb_trades_old_….csv）"
+        st["exit_mode"] = mode
+        self._save()
         self._reconcile()
         eq = self.ex.equity()
         self.ready = True
-        st = self.st
         self._notify(
             f"✅ 已啟動\n合約：{self.spec.symbol}（模擬倉）\n權益：{eq:,.2f}\n"
-            f"每筆風險 {self.cfg.risk_pct}%｜停利 {self.cfg.rr}R｜槓桿 {self.cfg.leverage}x｜"
+            f"每筆風險 {self.cfg.risk_pct}%｜{self._exit_desc()}｜槓桿 {self.cfg.leverage}x｜"
             f"{'雙向' if self.ex.dual else '單向'}持倉\n"
             f"回測單：{'開（紐約 08:00 方向成立就掛）' if self.cfg.retest else '關'}\n"
             f"已完成 {st['n']}/{self.cfg.max_trades} 筆"
-            + ("（已達上限，不再下新單）" if st["stopped"] else ""))
+            + ("（已達上限，不再下新單）" if st["stopped"] else "") + reset_note)
+
+    @property
+    def split(self) -> bool:
+        return self.cfg.exit_mode == "split"
+
+    def _exit_desc(self) -> str:
+        if self.split:
+            return f"停利：{self.cfg.part_r:g}R 出一半＋剩下保本跑到 14:00"
+        return f"停利 {self.cfg.rr}R"
 
     def tick(self, now: datetime):
         self.now = now
@@ -708,12 +754,13 @@ class LondonBot:
         equity = self.ex.equity()
         pp = self.spec.price_prec
         buf, cap = ref * c.buf_pct / 100, ref * c.sl_cap_pct / 100
+        k = c.part_r if self.split else c.rr                  # 分批：tp 是第一批（2.5R）的預估價，實際以成交價重算
         le = hi + buf
         ls = max(lo - buf, le - cap)
-        lt = le + c.rr * (le - ls)
+        lt = le + k * (le - ls)
         se = lo - buf
         ss = min(hi + buf, se + cap)
-        stp = se - c.rr * (ss - se)
+        stp = se - k * (ss - se)
         sides = {}
         for key, e, s, t in (("long", le, ls, lt), ("short", se, ss, stp)):
             e, s, t = round(e, pp), round(s, pp), round(t, pp)
@@ -739,11 +786,13 @@ class LondonBot:
     def _plan_text(self, p: dict) -> str:
         d = date.fromisoformat(p["day"])
         L, S = p["long"], p["short"]
+        tpn = f"{self.cfg.part_r:g}R 出一半" if self.split else "停利"
         return (f"📐 {d.month}/{d.day} 區間（紐約 20:00～01:00）\n"
                 f"高 {p['hi']:,.2f}｜低 {p['lo']:,.2f}｜高度 {p['rng']:.2f}%\n"
-                f"做多：突破 {L['entry']:,.2f} → 停損 {L['sl']:,.2f}｜停利 {L['tp']:,.2f}｜數量 {L['qty']}\n"
-                f"做空：跌破 {S['entry']:,.2f} → 停損 {S['sl']:,.2f}｜停利 {S['tp']:,.2f}｜數量 {S['qty']}\n"
-                f"每筆風險約 {p['equity'] * self.cfg.risk_pct / 100:,.0f}｜"
+                f"做多：突破 {L['entry']:,.2f} → 停損 {L['sl']:,.2f}｜{tpn} {L['tp']:,.2f}｜數量 {L['qty']}\n"
+                f"做空：跌破 {S['entry']:,.2f} → 停損 {S['sl']:,.2f}｜{tpn} {S['tp']:,.2f}｜數量 {S['qty']}\n"
+                + ("剩下一半：停損移到進場價，紐約 14:00 平倉\n" if self.split else "")
+                + f"每筆風險約 {p['equity'] * self.cfg.risk_pct / 100:,.0f}｜"
                 f"有效到台灣 {ms_to_tpe(p['end_ms'])}"
                 + (f"\n方向成立的話，台灣 {ms_to_tpe(to_ms(ny_dt(d, self.cfg.rt_start)))[-5:]} 會掛回測單"
                    if self.cfg.retest else ""))
@@ -824,7 +873,7 @@ class LondonBot:
         self._save()
         attached, oid = True, ""
         try:
-            oid = self.ex.open_market(side, qty, sl, tp)
+            oid = self.ex.open_market(side, qty, sl, None if self.split else tp)
         except BingXError as e:
             attached = False
             log.warning("附帶停損停利的市價單被拒（%s），改成先進場再掛保護單", e)
@@ -850,13 +899,16 @@ class LondonBot:
         P = st["pos"]
         P.update(order_id=oid, fill=pos.avg if pos.avg > 0 else px, qty=pos.qty)
         st["phase"] = "in_pos"
+        if self.split:
+            self._init_leg(P)
         self._save()
-        ok = self._ensure_protection(side, pos.qty, sl, tp)
+        ok = self._protect_split(attached) if self.split else self._ensure_protection(side, pos.qty, sl, tp)
         slip = (P["fill"] - trig) * side
+        tp_txt = (f"{self.cfg.part_r:g}R 出一半 {P['tp1']:,.2f}（{P['half']}）" if self.split else f"停利 {tp:,.2f}")
         self._notify(f"{'🟢' if side == 1 else '🔴'} {name}進場 {P['fill']:,.2f}"
                      f"（觸發 {trig:,.2f}，滑價 {slip:+.2f}）{'｜' + note if note else ''}\n"
-                     f"數量 {pos.qty}｜停損 {sl:,.2f}｜停利 {tp:,.2f}"
-                     + ("" if attached else "\n（附帶停損停利被拒，已改用獨立掛單）"))
+                     f"數量 {pos.qty}｜停損 {sl:,.2f}｜{tp_txt}"
+                     + ("" if attached else "\n（附帶停損被拒，已改用獨立掛單）"))
         if not ok:
             self._flatten("保護單掛不上，市價平倉")
 
@@ -895,6 +947,180 @@ class LondonBot:
                          f"停利 {'有' if has_tp else '沒有'}）")
         return has_sl and has_tp
 
+    # ── 分批停利（v3）──
+    def _legs(self) -> list[dict]:
+        """目前持倉的各筆（第一筆、加碼的回測單），各自有自己的分批停利與停損。"""
+        out = []
+        P, rt = self.st.get("pos"), self.st.get("rt")
+        if P and P.get("tp1") is not None:
+            out.append(P)
+        if rt and rt.get("mode") == "add" and rt.get("status") == "filled" and rt.get("tp1") is not None:
+            out.append(rt)
+        return out
+
+    def _init_leg(self, L: dict):
+        side, fill, qty = L["side"], L["fill"], L["qty"]
+        risk = abs(L["trigger"] - L["sl"])
+        pp, qp = self.spec.price_prec, self.spec.qty_prec
+        step = 10 ** -qp
+        half = math.floor(qty * self.cfg.part_frac / step + 1e-9) * step
+        mn = max(self.spec.min_qty, step)
+        if half < mn or qty - half < mn:
+            half = qty                                        # 數量太小拆不開：整筆在 2.5R 出場
+        L.update(tp1=round(fill + side * self.cfg.part_r * risk, pp), half=round(half, qp), tp1_id="",
+                 tp1_done=False, part_px=None, part_qty=0.0, sl_id="", be=False, closed=False,
+                 exit_px=None, exit_reason="")
+        L["tp"] = L["tp1"]
+
+    def _find_order(self, otype_ok, price: float) -> str:
+        try:
+            self.sleep(1)
+            tol = 10 ** -self.spec.price_prec * 1.5
+            for o in self.ex.open_orders():
+                if otype_ok(o.type) and abs(o.stop - price) <= tol:
+                    return o.order_id
+        except (BingXError, OutcomeUnknown, RuntimeError) as e:
+            log.warning("查掛單失敗：%s", e)
+        return ""
+
+    def _ensure_tp1(self, L: dict) -> bool:
+        """確保這一筆的第一批停利單在交易所上（沒有就補掛）。回傳是否有掛著（或已成交）。"""
+        if L["tp1_done"] or L["closed"]:
+            return True
+        if L.get("tp1_id"):
+            o = self.ex.query_order(L["tp1_id"])
+            s = _norm_status(o.status)
+            if s in ("NEW", "PENDING", "PARTIALLYFILLED", "FILLED", "TRIGGERED"):
+                return True
+            L["tp1_id"] = ""                                  # 被取消了：重掛
+        oid = self._find_order(_is_tp, L["tp1"])
+        if not oid:
+            try:
+                oid = self.ex.place_reduce(L["side"], L["half"], "tp", L["tp1"])
+            except BingXError as e:
+                log.warning("掛分批停利失敗：%s", e)
+                oid = ""
+            except OutcomeUnknown:
+                oid = self._find_order(_is_tp, L["tp1"])
+        L["tp1_id"] = oid
+        self._save()
+        return bool(oid)
+
+    def _protect_split(self, attached: bool = True) -> bool:
+        """進場（或回測單成交）後：停損要看得到、每一筆的分批停利要掛上。"""
+        legs = [L for L in self._legs() if not L["closed"]]
+        if not legs:
+            return True
+        has_sl = False
+        for i in range(5 if attached else 1):                 # 附帶的停損可能晚一兩秒才出現
+            has_sl = any(_is_sl(o.type) for o in self.ex.open_orders())
+            if has_sl:
+                break
+            if i < 4 and attached:
+                self.sleep(1)
+        if not has_sl or not attached:
+            for L in legs:
+                rem = round(L["qty"] - L["part_qty"], self.spec.qty_prec)
+                stop = L["fill"] if L["tp1_done"] else L["sl"]
+                try:
+                    L["sl_id"] = self.ex.place_reduce(L["side"], rem, "sl", stop) or ""
+                except (BingXError, OutcomeUnknown) as e:
+                    log.warning("掛停損失敗：%s", e)
+            self.sleep(1)
+            has_sl = any(_is_sl(o.type) for o in self.ex.open_orders())
+        tp_ok = all(self._ensure_tp1(L) for L in legs)
+        self._save()
+        if not has_sl:
+            self._notify("🚨 停損沒有掛上")
+        elif not tp_ok:
+            self._error("分批停利單沒有掛上，下一輪會再補掛")
+        return has_sl
+
+    def _poll_legs(self):
+        """持倉中每 4 秒：分批停利成交了沒（成交就把停損移到進場價）、哪一筆已經先出場。"""
+        moved = False
+        held = None                                           # 有沒有持倉（需要補掛時才查）
+
+        def still_held(side):
+            nonlocal held
+            if held is None:
+                held = {p.side for p in self.ex.positions()}
+            return side in held
+
+        for L in self._legs():
+            if L["closed"] or L["tp1_done"]:
+                continue
+            if not L.get("tp1_id"):
+                if still_held(L["side"]):
+                    self._ensure_tp1(L)
+                continue
+            o = self.ex.query_order(L["tp1_id"])
+            s = _norm_status(o.status)
+            if s == "FILLED" or (s in ("CANCELLED", "EXPIRED") and o.qty > 0):
+                L.update(tp1_done=True, part_px=o.avg or L["tp1"], part_qty=o.qty or L["half"])
+                self._save()
+                if L["part_qty"] < L["qty"] - 1e-9:
+                    moved = True
+                    rem = round(L["qty"] - L["part_qty"], self.spec.qty_prec)
+                    r = (L["part_px"] - L["fill"]) * L["side"] / abs(L["trigger"] - L["sl"])
+                    self._notify(f"✂️ {L.get('kind', '首筆') if L is self.st.get('pos') else RT_KIND}"
+                                 f" {self.cfg.part_r:g}R 先出一半：{L['part_qty']} @ {L['part_px']:,.2f}（{r:+.2f}R）\n"
+                                 f"剩下 {rem} 停損移到進場價 {L['fill']:,.2f}，紐約 14:00 平倉")
+            elif s in ("CANCELLED", "EXPIRED", "FAILED", "REJECTED"):
+                L["tp1_id"] = ""
+                if still_held(L["side"]):                     # 持倉已經不在（停損出場時交易所會順便取消）就不補
+                    self._ensure_tp1(L)
+                else:
+                    self._save()
+        if moved:
+            self._move_stops()
+        for L in self._legs():                                # 某一筆的停損（多半是保本）已經先成交
+            if L["closed"] or not L.get("sl_id"):
+                continue
+            o = self.ex.query_order(L["sl_id"])
+            if _norm_status(o.status) == "FILLED":
+                L.update(closed=True, exit_px=o.avg or (L["fill"] if L["tp1_done"] else L["sl"]),
+                         exit_reason="保本" if L["tp1_done"] else "停損")
+                if L.get("tp1_id") and not L["tp1_done"]:
+                    try:
+                        self.ex.cancel_order(L["tp1_id"])
+                    except (BingXError, OutcomeUnknown) as e:
+                        log.warning("取消分批停利失敗：%s", e)
+                self._save()
+                if any(x is not L and not x["closed"] for x in self._legs()):    # 最後一筆出場時由總結訊息通知
+                    self._notify(f"⚪ {'回測單' if L is self.st.get('rt') else '首筆'}"
+                                 f"{'剩下的部分' if L['tp1_done'] else ''}{L['exit_reason']}出場 "
+                                 f"{L['exit_px']:,.2f}，另一筆繼續")
+
+    def _move_stops(self):
+        """重掛所有停損：已分批的那筆停損在進場價，還沒分批的維持原停損。"""
+        legs = [L for L in self._legs() if not L["closed"]]
+        if not legs:
+            return
+        try:
+            self.ex.cancel_all(("STOP_MARKET",))             # 伺服器端取消（含看不到的附帶停損）
+        except (BingXError, OutcomeUnknown) as e:
+            log.warning("取消舊停損失敗：%s", e)
+        ok = True
+        for L in legs:
+            rem = round(L["qty"] - L["part_qty"], self.spec.qty_prec)
+            if rem <= 0:
+                continue
+            stop = L["fill"] if L["tp1_done"] else L["sl"]
+            try:
+                L["sl_id"] = self.ex.place_reduce(L["side"], rem, "sl", stop) or ""
+            except BingXError as e:
+                log.warning("掛停損失敗：%s", e)
+                ok = False
+            except OutcomeUnknown:
+                L["sl_id"] = self._find_order(_is_sl, stop)
+                ok = ok and bool(L["sl_id"])
+            L["be"] = L["tp1_done"]
+        self._save()
+        if not ok:
+            self._notify("🚨 移動停損失敗，為了安全全部平倉")
+            self._flatten("停損掛不上，市價平倉")
+
     # ── 持倉中 ──
     def _tick_pos(self):
         P = self.st["pos"]
@@ -911,6 +1137,10 @@ class LondonBot:
         rt = self.st.get("rt")
         if rt and rt.get("mode") == "add" and rt.get("status") == "placed":
             self._poll_rt()                                   # 加碼單成交了沒、到 12:00 要不要取消
+        if self.split and self.st["phase"] == "in_pos":
+            self._poll_legs()
+            if self.st["phase"] != "in_pos":
+                return
         ps = self.ex.positions()
         if any(p.side != P["side"] for p in ps):
             self._notify("🚨 出現反方向的持倉，全部平倉")
@@ -933,8 +1163,14 @@ class LondonBot:
         except Exception as e:            # noqa: BLE001
             log.warning("查歷史訂單失敗：%s", e)
             orders = []
+        skip = {str(P.get("order_id"))}
+        for L in self._legs():                                # 分批停利、已經先出場那一筆的停損：不是最後的出場
+            if L.get("tp1_done") and L.get("tp1_id"):
+                skip.add(str(L["tp1_id"]))
+            if L.get("closed") and L.get("sl_id"):
+                skip.add(str(L["sl_id"]))
         cands = [o for o in orders if o.status == "FILLED" and o.side == close_side and o.avg > 0
-                 and o.order_id != str(P.get("order_id")) and o.time_ms >= P["entry_ms"] - 5_000]
+                 and o.order_id not in skip and o.time_ms >= P["entry_ms"] - 5_000]
         if cands:
             o = max(cands, key=lambda x: x.time_ms)
             why = ("停利" if _is_tp(o.type) else "停損" if _is_sl(o.type)
@@ -1018,8 +1254,8 @@ class LondonBot:
         if st["phase"] == "in_pos" and P and P.get("kind", "首筆") == "首筆" and P["entry_ms"] < start_ms:
             side, mode, why = P["side"], "add", "第一筆還在場內，價格在突破價外面"
         elif (st["phase"] == "done" and first and first.get("day") == plan["day"]
-              and first.get("reason") == "停利" and first.get("exit_ms", start_ms) < start_ms):
-            side, mode, why = first["side"], "fresh", "第一筆已經停利"
+              and (first.get("reason") == "停利" or first.get("tp1")) and first.get("exit_ms", start_ms) < start_ms):
+            side, mode, why = first["side"], "fresh", "第一筆已經停利" if first.get("reason") == "停利" else "第一筆已經分批停利"
         else:
             return done()
         L = plan["long" if side == 1 else "short"]
@@ -1027,9 +1263,13 @@ class LondonBot:
         done()
         if not (px - L["entry"]) * side > 0:
             return                                            # 價格在突破價裡面：方向不算成立，不掛
+        if self.split and mode == "add":
+            ref = P["fill"] if abs(P["fill"] - L["entry"]) > L["entry"] * 0.0002 else L["entry"]
+            if not (px - ref) * side > 0:
+                return                                        # 第一筆還沒賺（跳空成交才用成交價，幾毛錢滑價不算）：方向不算成立
         attached, oid = True, ""
         try:
-            oid = self.ex.open_limit(side, L["qty"], L["entry"], L["sl"], L["tp"])
+            oid = self.ex.open_limit(side, L["qty"], L["entry"], L["sl"], None if self.split else L["tp"])
         except BingXError as e:
             log.warning("回測單附帶停損停利被拒（%s），改成成交後再補保護單", e)
             attached = False
@@ -1054,8 +1294,9 @@ class LondonBot:
         if mode == "fresh":
             st["phase"] = "rt_wait"
         self._save()
+        tpn = f"{self.cfg.part_r:g}R 出一半約" if self.split else "停利"
         self._notify(f"🔁 方向成立（{why}）→ 在 {L['entry']:,.2f} 掛{'多' if side == 1 else '空'}單等回測\n"
-                     f"停損 {L['sl']:,.2f}｜停利 {L['tp']:,.2f}｜數量 {L['qty']}｜"
+                     f"停損 {L['sl']:,.2f}｜{tpn} {L['tp']:,.2f}｜數量 {L['qty']}｜"
                      f"台灣 {ms_to_tpe(st['rt']['cancel_ms'])} 前沒成交就取消")
 
     def _price_before(self, t_ms: int) -> float:
@@ -1124,6 +1365,11 @@ class LondonBot:
                          "note": "", "kind": RT_KIND, "day": rt["day"]}
             rt["status"] = "converted"
             st["phase"] = "in_pos"
+            if self.split:
+                self._init_leg(st["pos"])
+        elif self.split:
+            rt["qty"] = qty
+            self._init_leg(rt)
         self._save()
         slip = (fill - rt["trigger"]) * side
         self._notify(f"{'🟢' if side == 1 else '🔴'} 回測單成交 {fill:,.2f}（{'新倉' if mode == 'fresh' else '加碼'}，"
@@ -1131,6 +1377,16 @@ class LondonBot:
         mine = [p for p in self.ex.positions() if p.side == side]
         if not mine:
             return                                            # 成交後已經出場：下一輪會補記錄
+        if self.split:
+            L = st["pos"] if mode == "fresh" else rt
+            if not rt.get("attached", True):
+                try:
+                    L["sl_id"] = self.ex.place_reduce(side, L["qty"], "sl", L["sl"]) or ""
+                except (BingXError, OutcomeUnknown) as e:
+                    log.warning("回測單補停損失敗：%s", e)
+            if not self._protect_split(True):
+                self._flatten("保護單掛不上，市價平倉")
+            return
         if not rt.get("attached", True):
             for kind, price in (("sl", rt["sl"]), ("tp", rt["tp"])):
                 try:
@@ -1192,9 +1448,11 @@ class LondonBot:
         side = P["side"]
         fill = P["fill"] or exit_px
         risk = abs(P["trigger"] - P["sl"])
-        r_mult = (exit_px - fill) * side / risk if risk > 0 else 0.0
+        q, pq = P["qty"], min(P.get("part_qty") or 0.0, P["qty"])
+        ppx = P.get("part_px") or exit_px
+        gross = ((ppx - fill) * pq + (exit_px - fill) * (q - pq)) * side      # 分批：先出的那批＋剩下的
+        r_mult = gross / (q * risk) if risk > 0 and q > 0 else 0.0
         slip = (fill - P["trigger"]) * side
-        gross = (exit_px - fill) * side * P["qty"]
         now_ms = self._now_ms()
         st["n"] += 1
         st["wins"] += 1 if r_mult > 0 else 0
@@ -1208,7 +1466,8 @@ class LondonBot:
         self._csv_write({
             "日期": P.get("day"), "類型": kind, "方向": "多" if side == 1 else "空", "備註": P.get("note", ""),
             "觸發價": P["trigger"], "成交價": round(fill, 4), "滑價": round(slip, 4),
-            "停損": P["sl"], "停利": P["tp"], "數量": P["qty"], "出場價": round(exit_px, 4),
+            "停損": P["sl"], "停利": P["tp"], "數量": P["qty"],
+            "分批數量": round(pq, 4), "分批價": round(ppx, 4) if pq else "", "出場價": round(exit_px, 4),
             "出場原因": reason, "R": round(r_mult, 3), "毛損益": round(gross, 2),
             "進場時間(台灣)": ms_to_tpe(P["entry_ms"]), "出場時間(台灣)": ms_to_tpe(now_ms),
             "出場後權益": round(eq, 2)})
@@ -1230,15 +1489,29 @@ class LondonBot:
         except Exception:                 # noqa: BLE001
             eq = float("nan")
         kind = P.get("kind", "首筆")
-        lines = [self._log_trade(P, kind, exit_px, reason, eq)]
+
+        def leg_exit(L):
+            px, why = (L["exit_px"], L["exit_reason"]) if L.get("closed") else (exit_px, reason)
+            if L.get("tp1_done") and why == "停損":
+                why = "保本"
+            if L.get("tp1_done") and (L.get("part_qty") or 0) < L["qty"] - 1e-9:
+                why = f"{self.cfg.part_r:g}R出半→{why}"
+            return px, why
+
+        px1, why1 = leg_exit(P)
+        lines = [self._log_trade(P, kind, px1, why1, eq)]
         if rt and rt.get("mode") == "add" and rt.get("status") == "filled" and kind == "首筆":
             add = {"side": rt["side"], "trigger": rt["trigger"], "sl": rt["sl"], "tp": rt["tp"],
                    "qty": rt["fill_qty"], "fill": rt["fill"], "entry_ms": rt["fill_ms"], "note": "加碼",
-                   "day": rt["day"]}
-            lines.append(self._log_trade(add, RT_KIND, exit_px, reason, eq))
+                   "day": rt["day"], "part_qty": rt.get("part_qty"), "part_px": rt.get("part_px"),
+                   "tp1_done": rt.get("tp1_done"), "closed": rt.get("closed"), "exit_px": rt.get("exit_px"),
+                   "exit_reason": rt.get("exit_reason")}
+            px2, why2 = leg_exit(add)
+            lines.append(self._log_trade(add, RT_KIND, px2, why2, eq))
             rt["status"] = "done"
         if kind == "首筆":
-            st["first"] = {"side": P["side"], "reason": reason, "day": P.get("day"), "exit_ms": self._now_ms()}
+            st["first"] = {"side": P["side"], "reason": reason, "day": P.get("day"), "exit_ms": self._now_ms(),
+                           "tp1": bool(P.get("tp1_done"))}
         st["pos"] = None
         if st["n"] >= self.cfg.max_trades:
             st["stopped"] = True
@@ -1291,14 +1564,19 @@ class LondonBot:
             p = ps[0]
             if P and st["phase"] in ("in_pos", "entering") and P["side"] == p.side:
                 was_entering = st["phase"] == "entering"
-                if not (rt and rt.get("mode") == "add" and rt.get("status") == "filled"):
-                    P["qty"] = p.qty                          # 有加碼時不覆蓋第一筆的數量
+                inited = self.split and P.get("tp1") is not None
+                if not (rt and rt.get("mode") == "add" and rt.get("status") == "filled") and not inited:
+                    P["qty"] = p.qty                          # 有加碼、或已經在分批管理時不覆蓋
                 if not P.get("fill"):
                     P["fill"] = p.avg
                 st["phase"] = "in_pos"
+                if self.split and not inited:
+                    self._init_leg(P)
                 self._save()
-                if was_entering and not self._ensure_protection(p.side, p.qty, P["sl"], P["tp"]):
-                    self._flatten("保護單掛不上，市價平倉")
+                if was_entering:
+                    ok = self._protect_split(True) if self.split else self._ensure_protection(p.side, p.qty, P["sl"], P["tp"])
+                    if not ok:
+                        self._flatten("保護單掛不上，市價平倉")
                 return
             if st["phase"] == "rt_wait" and rt and rt.get("status") == "placed" and rt["side"] == p.side:
                 self._rt_filled(p.avg, p.qty)                 # 停機期間回測單成交了
@@ -1333,11 +1611,13 @@ class LondonBot:
         ny = self.now.astimezone(NY)
         d = ny.date()
         trig = p.avg
+        orig_sl = None
         if d.weekday() < 5 and ny_dt(d, self.cfg.range_end) + timedelta(seconds=20) <= ny < ny_dt(d, self.cfg.trade_end):
             try:
                 plan, _ = self._compute_plan(d)               # 用今天的區間還原觸發價
                 if plan:
                     trig = plan["long" if p.side == 1 else "short"]["entry"]
+                    orig_sl = plan["long" if p.side == 1 else "short"]["sl"]
                     tp = tp if tp is not None else plan["long" if p.side == 1 else "short"]["tp"]
             except Exception as e:        # noqa: BLE001
                 log.warning("還原計畫失敗：%s", e)
@@ -1348,6 +1628,19 @@ class LondonBot:
             "side": p.side, "trigger": trig, "sl": sl, "tp": tp, "qty": p.qty, "fill": p.avg,
             "entry_ms": self._now_ms(), "flat_ms": to_ms(ny_dt(d, self.cfg.trade_end)),
             "order_id": "", "note": "重啟接手", "day": d.isoformat(), "kind": kind})
+        if self.split:
+            L = st["pos"]
+            if abs(sl - p.avg) <= abs(p.avg) * 0.0003:        # 停損已經在進場價：分批已經出過了
+                L["sl"] = orig_sl if orig_sl is not None else p.avg - p.side * abs(p.avg) * 0.003   # 原本的停損（算 R 用）
+                self._init_leg(L)
+                L.update(tp1_done=True, be=True, note="重啟接手（分批已出，只記剩下的）")
+            else:
+                self._init_leg(L)
+                tp_o = next((o for o in oo if _is_tp(o.type) and o.stop > 0), None)
+                if tp_o is not None:
+                    L.update(tp1=tp_o.stop, tp1_id=tp_o.order_id, tp=tp_o.stop)
+                else:
+                    self._ensure_tp1(L)
         self._save()
         self._notify(f"🔁 接手持倉（{kind}）：{'多' if p.side == 1 else '空'} {p.qty} @ {p.avg:,.2f}｜"
                      f"停損 {sl:,.2f}｜停利 {tp:,.2f}｜台灣 {ms_to_tpe(st['pos']['flat_ms'])} 前平倉")
@@ -1360,7 +1653,8 @@ class LondonBot:
         if st.get("pos"):
             P = st["pos"]
             s.append(f"持倉（{P.get('kind', '首筆')}）：{'多' if P['side'] == 1 else '空'} {P['qty']} @ {P.get('fill')}"
-                     f"｜停損 {P['sl']}｜停利 {P['tp']}")
+                     f"｜停損 {P['fill'] if P.get('be') else P['sl']}｜停利 {P['tp']}"
+                     + ("｜已分批" if P.get("tp1_done") else ""))
         rt = st.get("rt")
         if rt and rt.get("status") in ("placed", "filled"):
             s.append(f"回測單：{'等成交' if rt['status'] == 'placed' else '已成交'} @ {rt['trigger']}")
