@@ -70,6 +70,36 @@ TAG = "🥇［倫敦突破・模擬倉］"
 MIN = 60_000
 RT_KIND = "回測單"
 PROTECT_TYPES = ("STOP_MARKET", "TAKE_PROFIT_MARKET")
+HOUR = 60 * MIN
+TIME_RESYNC_SEC = 600          # 每 10 分鐘重新跟 BingX 對時一次
+
+# 進場前波動（regime_test.py／target_test.py，2018～2026 Dukascopy）：H1 的 ATR(14) ÷ 最近 240 根 H1 ATR 的平均
+# 門檻＝2018～2022 年 H1 的三分位；期望值、勝率＝那一區的歷史平均（R 已扣點差 0.30）。只用來顯示，不影響下單。
+VOL_LO, VOL_HI = 0.8884, 1.0497
+VOL_EV = {"首筆": {"低": (-0.04, 0.40), "中": (0.19, 0.50), "高": (0.10, 0.45)},
+          RT_KIND: {"低": (0.07, 0.48), "中": (0.16, 0.53), "高": (0.12, 0.55)}}
+
+
+def gold_closed(ms: int) -> bool:
+    """跟回測一樣：紐約週五 17:00～週日 18:00 不算（BingX 黃金 24 小時都有成交，回測用的現貨資料沒有）。"""
+    t = datetime.fromtimestamp(ms / 1000, NY or UTC)
+    d, h = t.weekday(), t.hour
+    return d == 5 or (d == 4 and h >= 17) or (d == 6 and h < 18)
+
+
+def vol_ratio(bars: list, n: int = 14, avg: int = 240) -> float | None:
+    """H1 的 ATR(n)（Wilder）÷ 最近 avg 根 ATR 的平均，跟 regime_test 同算法。bars：已收盤、由舊到新。"""
+    if len(bars) < avg + n + 100:
+        return None
+    tr = []
+    for i in range(1, len(bars)):
+        h, l, pc = bars[i][2], bars[i][3], bars[i - 1][4]
+        tr.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atr = [sum(tr[:n]) / n]
+    for x in tr[n:]:
+        atr.append(atr[-1] + (x - atr[-1]) / n)
+    m = sum(atr[-avg:]) / avg
+    return atr[-1] / m if m > 0 else None
 
 
 def _is_tp(order_type: str) -> bool:
@@ -260,6 +290,7 @@ class BingX:
         self._secret = secret.encode()
         self.http = requests.Session()
         self.offset = 0                 # 伺服器時間 − 本機時間（毫秒）
+        self._synced_at = 0.0           # 上次對時的本機時間（秒）
         self.spec: Spec | None = None
         self.dual: bool | None = None   # True 雙向持倉、False 單向
         self.price_source = ""
@@ -289,6 +320,26 @@ class BingX:
 
     # ── 簽名請求（只會打到模擬倉）──
     def _signed(self, method: str, path: str, params: dict | None = None):
+        if time.time() - self._synced_at > TIME_RESYNC_SEC:
+            self._try_sync()                    # 定期重新對時，避免主機時鐘慢慢飄掉
+        try:
+            return self._signed_once(method, path, params)
+        except BingXError as e:
+            if str(e.code) != "109400":
+                raise
+            # 109400 = 時間戳超出 recvWindow：交易所直接拒絕、沒有執行，重新對時後再送一次是安全的
+            log.warning("BingX 時間戳誤差過大，重新對時後重送：%s", e.msg)
+            self.sync_time()
+            return self._signed_once(method, path, params)
+
+    def _try_sync(self):
+        try:
+            self.sync_time()
+        except Exception as e:                  # noqa: BLE001 對時失敗不影響這次請求，下次再試
+            self._synced_at = time.time() - TIME_RESYNC_SEC + 60
+            log.warning("重新對時失敗：%s", e)
+
+    def _signed_once(self, method: str, path: str, params: dict | None = None):
         p = {k: v for k, v in (params or {}).items() if v is not None}
         p["timestamp"] = int(time.time() * 1000) + self.offset
         p["recvWindow"] = 5000
@@ -339,6 +390,7 @@ class BingX:
         d = self._public("/openApi/swap/v2/server/time", allow_prod=False)
         t1 = time.time()
         self.offset = int(d["serverTime"]) - int((t0 + t1) / 2 * 1000)
+        self._synced_at = time.time()
 
     def resolve_contract(self, hint: str = "") -> Spec:
         data = self._public("/openApi/swap/v2/quote/contracts", allow_prod=False) or []
@@ -391,10 +443,10 @@ class BingX:
         pick = pick or max(rows, key=lambda r: _f(r.get("equity")))
         return _f(pick.get("equity")) or _f(pick.get("balance"))
 
-    def klines(self, start_ms: int, end_ms: int) -> list[tuple]:
-        """回傳開盤時間在 [start_ms, end_ms) 的 1 分 K：(time, open, high, low, close)，由舊到新。"""
+    def klines(self, start_ms: int, end_ms: int, interval: str = "1m") -> list[tuple]:
+        """回傳開盤時間在 [start_ms, end_ms) 的 K 線（預設 1 分 K）：(time, open, high, low, close)，由舊到新。"""
         d = self._public("/openApi/swap/v3/quote/klines",
-                         {"symbol": self.spec.symbol, "interval": "1m",
+                         {"symbol": self.spec.symbol, "interval": interval,
                           "startTime": int(start_ms), "endTime": int(end_ms) - 1, "limit": 1440})
         out = {}
         for r in d or []:
@@ -579,6 +631,7 @@ class LondonBot:
         self.state_path = os.path.join(cfg.data_dir, "lb_state.json")
         self.csv_path = os.path.join(cfg.data_dir, "lb_trades.csv")
         self.st = self._load()
+        self._h1 = None                                   # (小時, H1 K 線)：算波動用的快取
         self.now = datetime.now(UTC)
         self._err_seen: dict[str, float] = {}
         self._next_kline_ms = 0
@@ -591,7 +644,7 @@ class LondonBot:
     def _default_state() -> dict:
         return {"day": None, "phase": "idle", "plan": None, "pos": None, "last_check_ms": None,
                 "stopped": False, "n": 0, "wins": 0, "sum_r": 0.0, "sum_slip": 0.0,
-                "first": None, "rt": None, "rt_checked": None, "n_rt": 0, "wins_rt": 0, "sum_r_rt": 0.0}
+                "first": None, "rt": None, "rt_checked": None, "n_rt": 0, "wins_rt": 0, "sum_r_rt": 0.0, "vb": {}}
 
     def _load(self) -> dict:
         st = self._default_state()
@@ -659,7 +712,7 @@ class LondonBot:
         reset_note = ""
         if st.get("exit_mode", "fixed1" if st["n"] else None) not in (mode, None):
             old_n = st["n"]                                   # 出場方式換了：統計從 0 重新算（舊交易留在舊的 CSV）
-            st.update(n=0, wins=0, sum_r=0.0, sum_slip=0.0, n_rt=0, wins_rt=0, sum_r_rt=0.0, stopped=False)
+            st.update(n=0, wins=0, sum_r=0.0, sum_slip=0.0, n_rt=0, wins_rt=0, sum_r_rt=0.0, stopped=False, vb={})
             reset_note = f"\n🆕 出場方式改了，累計筆數從 0 重新算（之前的 {old_n} 筆會另存成 lb_trades_old_….csv）"
         st["exit_mode"] = mode
         self._save()
@@ -735,7 +788,7 @@ class LondonBot:
         st.update(plan=plan, phase="watching", last_check_ms=plan["range_end_ms"])
         self._save()
         self._next_kline_ms = 0                               # 立刻補查開機前有沒有觸價
-        self._notify(self._plan_text(plan))
+        self._notify(self._plan_text(plan) + self._vol_text("首筆", self._vol(self._now_ms()), preview=True))
 
     def _compute_plan(self, d: date):
         c = self.cfg
@@ -782,6 +835,36 @@ class LondonBot:
         if q <= 0 or q < self.spec.min_qty or q * entry < self.spec.min_usdt:
             return 0.0
         return round(q, qp)
+
+    def _vol(self, t_ms: int):
+        """t_ms 之前最後一根已收盤 H1 的「波動擴張」→ (值, 低／中／高)；抓不到回傳 None。只用來顯示。"""
+        try:
+            key = int(t_ms) // HOUR
+            if self._h1 is None or self._h1[0] != key:
+                self._h1 = (key, self.ex.klines(int(t_ms) - 55 * 24 * HOUR, int(t_ms), "1h"))
+            bars = [b for b in self._h1[1] if b[0] + HOUR <= t_ms and not gold_closed(b[0])]
+            v = vol_ratio(bars)
+        except Exception as e:            # noqa: BLE001
+            log.warning("算波動失敗：%s", e)
+            return None
+        if v is None:
+            return None
+        return round(v, 3), ("高" if v >= VOL_HI else "低" if v <= VOL_LO else "中")
+
+    @staticmethod
+    def _vol_text(kind: str, v, preview: bool = False) -> str:
+        if not v:
+            return "\n📊 波動：H1 資料不足，這筆沒有期望值"
+        ev, win = VOL_EV.get(kind, VOL_EV["首筆"])[v[1]]
+        if preview:
+            return (f"\n📊 目前波動 {v[1]}（{v[0]:.2f}）→ 現在突破的話，首筆回測期望值 {ev:+.2f}R、勝率 {win:.0%}"
+                    f"（觸發時會再算一次）")
+        return f"\n📊 進場前波動 {v[1]}（{v[0]:.2f}）→ 這類{kind}回測期望值 {ev:+.2f}R、勝率 {win:.0%}（只顯示，照常下單）"
+
+    def _vb_text(self) -> str:
+        vb = self.st.get("vb") or {}
+        parts = [f"{k} {vb[k][0]} 筆 {vb[k][1] / vb[k][0]:+.2f}R" for k in ("低", "中", "高") if vb.get(k) and vb[k][0]]
+        return ("\n   依進場前波動：" + "｜".join(parts)) if parts else ""
 
     def _plan_text(self, p: dict) -> str:
         d = date.fromisoformat(p["day"])
@@ -903,12 +986,17 @@ class LondonBot:
             self._init_leg(P)
         self._save()
         ok = self._protect_split(attached) if self.split else self._ensure_protection(side, pos.qty, sl, tp)
+        v = self._vol(P["entry_ms"])
+        if v:
+            P.update(vol=v[0], vol_b=v[1])
+            self._save()
         slip = (P["fill"] - trig) * side
         tp_txt = (f"{self.cfg.part_r:g}R 出一半 {P['tp1']:,.2f}（{P['half']}）" if self.split else f"停利 {tp:,.2f}")
         self._notify(f"{'🟢' if side == 1 else '🔴'} {name}進場 {P['fill']:,.2f}"
                      f"（觸發 {trig:,.2f}，滑價 {slip:+.2f}）{'｜' + note if note else ''}\n"
                      f"數量 {pos.qty}｜停損 {sl:,.2f}｜{tp_txt}"
-                     + ("" if attached else "\n（附帶停損被拒，已改用獨立掛單）"))
+                     + ("" if attached else "\n（附帶停損被拒，已改用獨立掛單）")
+                     + self._vol_text(P.get("kind", "首筆"), v))
         if not ok:
             self._flatten("保護單掛不上，市價平倉")
 
@@ -1370,10 +1458,13 @@ class LondonBot:
         elif self.split:
             rt["qty"] = qty
             self._init_leg(rt)
+        v = self._vol(rt["fill_ms"])
+        if v:
+            (st["pos"] if mode == "fresh" else rt).update(vol=v[0], vol_b=v[1])
         self._save()
         slip = (fill - rt["trigger"]) * side
         self._notify(f"{'🟢' if side == 1 else '🔴'} 回測單成交 {fill:,.2f}（{'新倉' if mode == 'fresh' else '加碼'}，"
-                     f"掛單價 {rt['trigger']:,.2f}，差 {slip:+.2f}）｜數量 {qty}")
+                     f"掛單價 {rt['trigger']:,.2f}，差 {slip:+.2f}）｜數量 {qty}" + self._vol_text(RT_KIND, v))
         mine = [p for p in self.ex.positions() if p.side == side]
         if not mine:
             return                                            # 成交後已經出場：下一輪會補記錄
@@ -1424,8 +1515,19 @@ class LondonBot:
             if os.path.exists(self.csv_path):
                 with open(self.csv_path, encoding="utf-8-sig", newline="") as fh:
                     header = next(csv.reader(fh), [])
-                if header != list(row):                       # 舊版欄位不同：另存，避免欄位錯亂
-                    os.replace(self.csv_path, self.csv_path.replace(".csv", f"_old_{int(time.time())}.csv"))
+                if header != list(row):
+                    if header and list(row)[:len(header)] == header:      # 只是後面多了新欄位：舊紀錄搬進新格式
+                        with open(self.csv_path, encoding="utf-8-sig", newline="") as fh:
+                            old = list(csv.DictReader(fh))
+                        tmp = self.csv_path + ".tmp"
+                        with open(tmp, "w", newline="", encoding="utf-8-sig") as fh:
+                            w = csv.DictWriter(fh, fieldnames=list(row))
+                            w.writeheader()
+                            for r in old:
+                                w.writerow({k: r.get(k, "") for k in row})
+                        os.replace(tmp, self.csv_path)
+                    else:                                     # 欄位不一樣：另存，避免欄位錯亂
+                        os.replace(self.csv_path, self.csv_path.replace(".csv", f"_old_{int(time.time())}.csv"))
             new = not os.path.exists(self.csv_path)
             with open(self.csv_path, "a", newline="", encoding="utf-8-sig") as fh:
                 w = csv.DictWriter(fh, fieldnames=list(row))
@@ -1463,6 +1565,12 @@ class LondonBot:
             st["sum_r_rt"] += r_mult
         else:
             st["sum_slip"] += slip                            # 滑價只統計突破進場
+        vb = P.get("vol_b")
+        ev = VOL_EV.get(kind, VOL_EV["首筆"]).get(vb) if vb else None
+        if vb:
+            c = st.setdefault("vb", {}).setdefault(vb, [0, 0.0])
+            c[0] += 1
+            c[1] += r_mult
         self._csv_write({
             "日期": P.get("day"), "類型": kind, "方向": "多" if side == 1 else "空", "備註": P.get("note", ""),
             "觸發價": P["trigger"], "成交價": round(fill, 4), "滑價": round(slip, 4),
@@ -1470,7 +1578,8 @@ class LondonBot:
             "分批數量": round(pq, 4), "分批價": round(ppx, 4) if pq else "", "出場價": round(exit_px, 4),
             "出場原因": reason, "R": round(r_mult, 3), "毛損益": round(gross, 2),
             "進場時間(台灣)": ms_to_tpe(P["entry_ms"]), "出場時間(台灣)": ms_to_tpe(now_ms),
-            "出場後權益": round(eq, 2)})
+            "出場後權益": round(eq, 2), "波動擴張": P.get("vol") or "", "波動區間": vb or "",
+            "回測期望值": ev[0] if ev else ""})
         icon = "✅" if r_mult > 0 else "❌" if r_mult < 0 else "➖"
         return (f"{icon} {kind}｜{reason}出場 {exit_px:,.2f}｜{r_mult:+.2f}R｜{gross:+,.2f}\n"
                 f"   進場 {fill:,.2f}（{'掛單價' if kind == RT_KIND else '觸發'} {P['trigger']:,.2f}，"
@@ -1505,7 +1614,7 @@ class LondonBot:
                    "qty": rt["fill_qty"], "fill": rt["fill"], "entry_ms": rt["fill_ms"], "note": "加碼",
                    "day": rt["day"], "part_qty": rt.get("part_qty"), "part_px": rt.get("part_px"),
                    "tp1_done": rt.get("tp1_done"), "closed": rt.get("closed"), "exit_px": rt.get("exit_px"),
-                   "exit_reason": rt.get("exit_reason")}
+                   "exit_reason": rt.get("exit_reason"), "vol": rt.get("vol"), "vol_b": rt.get("vol_b")}
             px2, why2 = leg_exit(add)
             lines.append(self._log_trade(add, RT_KIND, px2, why2, eq))
             rt["status"] = "done"
@@ -1533,6 +1642,7 @@ class LondonBot:
                  + (f"｜突破平均滑價 {st['sum_slip'] / nf:+.2f}" if nf else "")
                  + (f"\n   其中回測單 {st['n_rt']} 筆｜勝率 {st['wins_rt'] / st['n_rt']:.0%}｜"
                     f"平均 {st['sum_r_rt'] / st['n_rt']:+.2f}R" if st["n_rt"] else "")
+                 + self._vb_text()
                  + f"\n   權益 {eq:,.2f}")
         self._notify("\n".join(lines) + "\n" + stats)
         if st["stopped"]:
