@@ -3,6 +3,7 @@
 """
 import london_bot
 import asyncio
+import os
 import json
 import logging
 import time
@@ -514,30 +515,42 @@ async def main() -> None:
     await asyncio.sleep(3)
     await app.updater.start_polling(drop_pending_updates=True)
 
-    await app.bot.send_message(
-        chat_id=tg_module.TELEGRAM_CHAT_ID,
-        text=(
-            "🚀 賽克斯策略 Bot 已上線！\n\n"
-            "📐 型態：\n"
-            "  🟢 First Green Day\n"
-            "  💥 區間突破\n"
-            "  🔴 Short the Pump\n"
-            "  📉 Bounce Failure\n\n"
-            "⏱ 週期：15M / 1H / 4H\n"
-            f"👁 監控：{' / '.join(WATCHLIST)}\n"
-            "🛡 EMA50 趨勢過濾 + 資金費率過濾\n"
-            "📏 ATR 動態停損（2x ATR）\n\n"
-            "⬇️ 使用下方按鈕操作 Bot"
-        ),
-        reply_markup=tg_module.MAIN_KB,   # ← 上線時就直接顯示鍵盤
-    )
+    # 四型態（賽克斯）回測 2021～2026 樣本外每筆 −0.186R，已停用；要恢復設 SYKES_ENABLED=1
+    sykes_on = os.getenv("SYKES_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+
+    if not sykes_on:
+        await app.bot.send_message(
+            chat_id=tg_module.TELEGRAM_CHAT_ID,
+            text=("⏸ 賽克斯四型態已停用：不掃描、不發訊號、不開新倉。\n"
+                  "已經開著的幣圈倉位照常監控停利、停損。\n"
+                  "🥇 倫敦突破（黃金模擬倉）照常運作。"),
+            reply_markup=tg_module.MAIN_KB,
+        )
+    else:
+        await app.bot.send_message(
+            chat_id=tg_module.TELEGRAM_CHAT_ID,
+            text=(
+                "🚀 賽克斯策略 Bot 已上線！\n\n"
+                "📐 型態：\n"
+                "  🟢 First Green Day\n"
+                "  💥 區間突破\n"
+                "  🔴 Short the Pump\n"
+                "  📉 Bounce Failure\n\n"
+                "⏱ 週期：15M / 1H / 4H\n"
+                f"👁 監控：{' / '.join(WATCHLIST)}\n"
+                "🛡 EMA50 趨勢過濾 + 資金費率過濾\n"
+                "📏 ATR 動態停損（2x ATR）\n\n"
+                "⬇️ 使用下方按鈕操作 Bot"
+            ),
+            reply_markup=tg_module.MAIN_KB,   # ← 上線時就直接顯示鍵盤
+        )
     
     london_bot.start_in_background()
     
     try:
         # 掃描迴圈 + TP1 監控 + 持倉健康 + 日報排程同時執行
         await asyncio.gather(
-            _scan_loop(),
+            *([_scan_loop()] if sykes_on else []),
             _tp1_monitor_loop(),
             _monitor_positions_loop(),
             _daily_report_loop(),
